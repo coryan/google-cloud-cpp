@@ -19,35 +19,96 @@ set -euo pipefail
 source "$(dirname "$0")/../../ci/lib/init.sh"
 source module ci/lib/io.sh
 
-function print_service_textproto() {
-  local service_proto_path="${1#protos/}"
+function is_compute_service_proto() {
+  local proto_path="$1"
+  [[ "${proto_path}" =~ ^protos/google/cloud/compute/[^/\\]+/[^/\\]+/[^/\\]+\.proto$ ]] &&
+    [[ "${proto_path}" != protos/google/cloud/compute/*/internal/* ]]
+}
+
+function add_service_to_librarian_yaml() {
+  local proto_path="$1"
+  local librarian_yaml="${2:-${PROJECT_ROOT}/${LIBRARIAN_YAML_RELATIVE_PATH}}"
+  if ! is_compute_service_proto "${proto_path}"; then
+    return 0
+  fi
+
+  local service_proto_path="${proto_path#protos/}"
   local product_path="${service_proto_path%/*.proto}"
   local initial_copyright_year
-  initial_copyright_year=$(date +"%Y")
+  initial_copyright_year=$(date -u +"%Y")
+
+  if awk -v target="${service_proto_path}" '
+    /^[[:space:]]*-[[:space:]]+service_proto_path:[[:space:]]+/ {
+      val = $0
+      sub(/^[[:space:]]*-[[:space:]]+service_proto_path:[[:space:]]+/, "", val)
+      sub(/[[:space:]]+$/, "", val)
+      gsub(/^["\047]|["\047]$/, "", val)
+      if (val == target) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' "${librarian_yaml}"; then
+    return 0
+  fi
 
   local tmp
-  tmp="$(mktemp "${PROJECT_ROOT}/${GENERATOR_CONFIG_RELATIVE_PATH}.XXXXXX")"
-  (
-    sed -n '/# update_discovery_doc.sh additions/q;p' "${PROJECT_ROOT}/${GENERATOR_CONFIG_RELATIVE_PATH}"
-    cat <<_EOF_
-  rest_services {
-    service_proto_path: "${service_proto_path}"
-    product_path: "${product_path}"
-    initial_copyright_year: "${initial_copyright_year}"
-    retryable_status_codes: ["kUnavailable"]
-    generate_rest_transport: true
-    generate_grpc_transport: false
-  }
-
-_EOF_
-    sed -n '/# update_discovery_doc.sh additions/,$p' "${PROJECT_ROOT}/${GENERATOR_CONFIG_RELATIVE_PATH}"
-  ) >"${tmp}"
-  mv "${tmp}" "${PROJECT_ROOT}/${GENERATOR_CONFIG_RELATIVE_PATH}"
+  tmp="$(mktemp "${librarian_yaml}.XXXXXX")"
+  if ! awk \
+    -v service_proto_path="${service_proto_path}" \
+    -v product_path="${product_path}" \
+    -v copyright_year="${initial_copyright_year}" '
+    function emit_service() {
+      print "        - service_proto_path: " service_proto_path
+      print "          product_path: " product_path
+      print "          copyright_year: \"" copyright_year "\""
+      print "          retryable_status_codes:"
+      print "            - kUnavailable"
+      print "          generate_rest_transport: true"
+      print "          generate_grpc_transport: false"
+      print "          proto_file_source: discovery_document"
+    }
+    function is_section_end(line,    indent, ch) {
+      match(line, /^ */)
+      indent = RLENGTH
+      ch = substr(line, indent + 1, 1)
+      return (indent <= 6 && ch != "" && ch != "#")
+    }
+    in_compute && in_services && !inserted && is_section_end($0) {
+      emit_service()
+      inserted = 1
+      in_compute = 0
+      in_services = 0
+    }
+    /^  - name: compute$/ {
+      in_compute = 1
+    }
+    in_compute && /^      services:$/ {
+      in_services = 1
+    }
+    { print }
+    END {
+      if (in_compute && in_services && !inserted) {
+        emit_service()
+        inserted = 1
+      }
+      if (!inserted) {
+        print "error: could not find libraries[name=compute].cpp.services in " FILENAME > "/dev/stderr"
+        exit 1
+      }
+    }
+  ' "${librarian_yaml}" >"${tmp}"; then
+    rm -f "${tmp}"
+    return 1
+  fi
+  chmod --reference="${librarian_yaml}" "${tmp}" 2>/dev/null || chmod 0644 "${tmp}"
+  mv "${tmp}" "${librarian_yaml}"
 }
 
 function add_service_directory() {
-  compute_proto_path="${1#protos/google/cloud/compute/}"
-  service_dir="${compute_proto_path%/*.proto}/"
+  local compute_proto_path="${1#protos/google/cloud/compute/}"
+  local service_dir="${compute_proto_path%/*.proto}/"
   echo "    \"${service_dir}\""
   sed -i -f - "${PROJECT_ROOT}/${COMPUTE_SERVICE_DIRS_CMAKE_RELATIVE_PATH}" <<EOT
   /^set(service_dirs$/ {
@@ -86,7 +147,7 @@ readonly CREATE_BRANCH
 
 readonly COMPUTE_DISCOVERY_DOCUMENT_URL="https://raw.githubusercontent.com/googleapis/discovery-artifact-manager/master/discoveries/compute.v1.json"
 readonly COMPUTE_DISCOVERY_JSON_RELATIVE_PATH="generator/discovery/compute_public_google_rest_v1.json"
-readonly GENERATOR_CONFIG_RELATIVE_PATH="generator/generator_config.textproto"
+readonly LIBRARIAN_YAML_RELATIVE_PATH="librarian.yaml"
 readonly COMPUTE_SERVICE_DIRS_CMAKE_RELATIVE_PATH="google/cloud/compute/service_dirs.cmake"
 readonly COMPUTE_SERVICE_DIRS_BZL_RELATIVE_PATH="google/cloud/compute/service_dirs.bzl"
 
@@ -136,41 +197,37 @@ git commit -m"chore(compute): update discovery doc circa ${REVISION}" \
 io::log_h2 "Running generate-libraries with UPDATED_DISCOVERY_DOCUMENT=compute"
 UPDATED_DISCOVERY_DOCUMENT=compute ci/cloudbuild/build.sh -t generate-libraries-pr
 
-io::log_h2 "Adding new compute internal protos"
-git add "${PROJECT_ROOT}/protos/google/cloud/compute/v1/internal"
+io::log_h2 "Updating compute internal protos"
+git add -A "${PROJECT_ROOT}/protos/google/cloud/compute/v1/internal"
 
 NEW_FILES=$(git ls-files --others --exclude-standard protos/)
+proto_array=()
 if [[ -n "${NEW_FILES}" ]]; then
-  git add protos/google/cloud/compute
+  while IFS= read -r file; do
+    if is_compute_service_proto "${file}"; then
+      proto_array+=("${file}")
+    fi
+  done <<<"${NEW_FILES}"
+fi
 
-  io::log_h2 "Formatting generated protos"
-  git ls-files -z -- '*.proto' |
-    xargs -P "$(nproc)" -n 50 -0 clang-format -i
-  git ls-files -z -- '*.proto' |
-    xargs -r -P "$(nproc)" -n 50 -0 sed -i 's/[[:blank:]]\+$//'
+if ((${#proto_array[@]} > 0)); then
+  git add "${proto_array[@]}"
 
   io::log_red "New resources defined in Discovery Document created new protos:"
-  echo "${NEW_FILES}"
-  mapfile -t proto_array < <(echo "${NEW_FILES}")
-  io::log_red "Adding rest_services definitions to the generator_config.textproto."
+  printf '%s\n' "${proto_array[@]}"
+  io::log_red "Adding service definitions to ${LIBRARIAN_YAML_RELATIVE_PATH}."
   for i in "${proto_array[@]}"; do
     echo "${i}"
-    print_service_textproto "${i}"
+    add_service_to_librarian_yaml "${i}"
   done
 fi
 
-io::log_h2 "Running generate-libraries with updated generator_config.textproto"
+io::log_h2 "Running generate-libraries with updated ${LIBRARIAN_YAML_RELATIVE_PATH}"
 ci/cloudbuild/build.sh -t generate-libraries-pr || true
 
-if [[ -n "${NEW_FILES}" ]]; then
+if ((${#proto_array[@]} > 0)); then
   io::log_h2 "Adding new compute generated service code"
   git add google/cloud/compute
-
-  io::log_h2 "Formatting generated code"
-  git ls-files -z -- '*.h' '*.cc' |
-    xargs -P "$(nproc)" -n 50 -0 clang-format -i
-  git ls-files -z -- '*.h' '*.cc' |
-    xargs -r -P "$(nproc)" -n 50 -0 sed -i 's/[[:blank:]]\+$//'
 
   io::log_yellow "Adding new directories to ${COMPUTE_SERVICE_DIRS_CMAKE_RELATIVE_PATH}"
   for i in "${proto_array[@]}"; do
@@ -193,8 +250,8 @@ EOF
     cmake -P "${CMAKE_SCRIPT}"
   )
 
-  git commit -m"chore(compute): update generator_config.textproto and service_dirs files" \
-    "${PROJECT_ROOT}/${GENERATOR_CONFIG_RELATIVE_PATH}" \
+  git commit -m"chore(compute): update ${LIBRARIAN_YAML_RELATIVE_PATH} and service_dirs files" \
+    "${PROJECT_ROOT}/${LIBRARIAN_YAML_RELATIVE_PATH}" \
     "${PROJECT_ROOT}/${COMPUTE_SERVICE_DIRS_CMAKE_RELATIVE_PATH}" \
     "${PROJECT_ROOT}/${COMPUTE_SERVICE_DIRS_BZL_RELATIVE_PATH}"
 fi

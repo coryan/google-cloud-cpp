@@ -129,9 +129,12 @@ git commit -m "feat(${library}): generate library"
   of `cpp.services` determines which service's YAML supplies the scaffold
   metadata.
 - **Compute Discovery libraries (`compute`):** The `compute` library is
-  generated in two phases from Discovery documents. Phase 1 synthesizes
-  `protos/google/cloud/compute/v1/...` from `sources.discovery` using
-  `UPDATED_DISCOVERY_DOCUMENT=1 ci/cloudbuild/builds/generate-libraries.sh`.
+  generated in two phases from the Compute Discovery Document configured under
+  `libraries[name=compute].cpp.discovery_protos` in [librarian.yaml]. Phase 1
+  synthesizes `protos/google/cloud/compute/**/*.proto` and
+  `google/cloud/compute/**/*_proto_export.h` using
+  `librarian generate --discovery-protos compute` or
+  `UPDATED_DISCOVERY_DOCUMENT=compute ci/cloudbuild/builds/generate-libraries.sh`.
   Phase 2 runs `librarian generate compute` to generate the C++ library from
   those protos.
 

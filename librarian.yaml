@@ -944,6 +944,16 @@ libraries:
     cpp:
       omit_doc_dir: true
       omit_mocks_install_directory: true
+      discovery_protos:
+        document_path: generator/discovery/compute_public_google_rest_v1.json
+        document_url: file:///workspace/generator/discovery/compute_public_google_rest_v1.json
+        output_path: protos
+        export_output_path: .
+        operation_services:
+          - GlobalOperations
+          - GlobalOrganizationOperations
+          - RegionOperations
+          - ZoneOperations
       http_operation_services:
         - service: GlobalOperations
           include_header: google/cloud/compute/global_operations/v1/global_operations.pb.h

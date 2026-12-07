@@ -18,35 +18,7 @@ set -euo pipefail
 
 source "$(dirname "$0")/../../lib/init.sh"
 source module ci/cloudbuild/builds/lib/features.sh
-source module ci/cloudbuild/builds/lib/git.sh
 source module ci/lib/io.sh
-
-if [[ -n "${UPDATED_DISCOVERY_DOCUMENT:-}" ]]; then
-  cd "${PROJECT_ROOT}"
-  source module ci/cloudbuild/builds/lib/bazel.sh
-
-  bazel_output_base="$(bazel info output_base)"
-  protobuf_proto_path="${bazel_output_base}/external/protobuf+/src"
-  googleapis_proto_path="${bazel_output_base}/external/googleapis+"
-  newer_tmp_file="$(mktemp)"
-
-  io::log_h2 "Running the generator to emit protos from discovery docs"
-  bazel run --action_env=GOOGLE_CLOUD_CPP_ENABLE_CLOG=yes \
-    //generator:google-cloud-cpp-codegen -- \
-    --protobuf_proto_path="${protobuf_proto_path}" \
-    --googleapis_proto_path="${googleapis_proto_path}" \
-    --discovery_proto_path="${PROJECT_ROOT}/protos" \
-    --output_path="${PROJECT_ROOT}/protos" \
-    --export_output_path="${PROJECT_ROOT}" \
-    --check_comment_substitutions=true \
-    --generate_discovery_protos=true \
-    --config_file="${PROJECT_ROOT}/generator/generator_config.textproto"
-
-  io::log_h2 "Removing obsolete google/cloud/compute/v1/internal/*.proto"
-  find "${PROJECT_ROOT}/protos/google/cloud/compute/v1/internal/" -name '*.proto' -a ! -newer "${newer_tmp_file}" -exec git rm {} \;
-  rm "${newer_tmp_file}"
-  exit 0
-fi
 
 LIBRARIAN="${LIBRARIAN:-librarian}"
 if ! librarian_bin="$(command -v "${LIBRARIAN}")"; then
@@ -58,6 +30,21 @@ if [[ "${librarian_bin}" != /* ]]; then
 fi
 
 cd "${PROJECT_ROOT}"
+
+if [[ -n "${UPDATED_DISCOVERY_DOCUMENT:-}" ]]; then
+  io::log_h2 "Running librarian to emit protos from discovery docs"
+  case "${UPDATED_DISCOVERY_DOCUMENT}" in
+    1 | true | yes)
+      "${librarian_bin}" generate --discovery-protos --all
+      ;;
+    *)
+      "${librarian_bin}" generate --discovery-protos "${UPDATED_DISCOVERY_DOCUMENT}"
+      ;;
+  esac
+  exit 0
+fi
+
+source module ci/cloudbuild/builds/lib/git.sh
 
 if [[ -n "${GENERATE_GOLDEN_ONLY:-}" ]]; then
   io::log_h2 "Running librarian to update the golden files"
