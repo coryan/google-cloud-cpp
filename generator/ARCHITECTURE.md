@@ -143,35 +143,41 @@ sequenceDiagram
     Note over CB: Runs librarian generate --discovery-protos compute
     CB-->>Script: Write formatted .proto & *_proto_export.h files and remove obsolete common_*.proto
 
-    rect rgb(240, 240, 240)
-        Note over Script: If new Compute service protos are detected:
-        Script->>Config: Add service definition using add_service_to_librarian_yaml
-        Script->>CB: Run Phase 2: generate-libraries-pr (without exit early)
-        Note over CB: Runs librarian generate --all to emit C++ code from Protos
-        CB-->>Script: Write C++ client library code under google/cloud/compute/
-        Script->>Script: Update service_dirs.cmake and service_dirs.bzl with new resource directories
+    opt New Compute service protos detected
+        Script->>Config: Add service definitions using add_service_to_librarian_yaml
     end
 
-    Script->>Git: Commit updated config & C++ generated code
+    Script->>CB: Run Phase 2: generate-libraries-pr (without UPDATED_DISCOVERY_DOCUMENT)
+    Note over CB: Runs librarian generate --all to emit C++ code from Protos
+    CB-->>Script: Write C++ client library code under google/cloud/compute/
+
+    opt New Compute service protos detected
+        Script->>Script: Update service_dirs.cmake and service_dirs.bzl with new resource directories
+        Script->>Git: Commit updated librarian.yaml and service_dirs files
+    end
+
+    Script->>Git: Commit updated generated code
 ```
 
 When a developer runs this script:
 
-1. It pulls the latest discovery document from the web.
+1. It pulls the latest discovery document from the web and commits it.
 1. It runs the build system in Cloud Build (`generate-libraries-pr`) with
    `UPDATED_DISCOVERY_DOCUMENT=compute`. This invokes
    `ci/cloudbuild/builds/generate-libraries.sh`, which runs
    `librarian generate --discovery-protos compute` to perform **Phase 1**
    (writing formatted `.proto` files and `*_proto_export.h` headers and removing
    obsolete `common_*.proto` files), then exits early.
-1. If new Compute service `.proto` files are detected:
-   - It dynamically updates `librarian.yaml` to append new service entries to
-     `libraries[name=compute].cpp.services`.
-   - It re-runs `generate-libraries-pr`, this time executing **Phase 2**
-     (`librarian generate --all`) to generate the C++ client code.
-   - It inserts the new directories into the Compute CMake and Bazel lists
-     (`google/cloud/compute/service_dirs.cmake` and
-     `google/cloud/compute/service_dirs.bzl`).
-1. It commits both the configuration updates (`librarian.yaml` and
-   `service_dirs.*`) and all generated code (protos, export headers, and C++
-   client sources).
+1. If new Compute service `.proto` files are detected, it dynamically updates
+   `librarian.yaml` to append new service entries to
+   `libraries[name=compute].cpp.services`.
+1. It runs `generate-libraries-pr` again without `UPDATED_DISCOVERY_DOCUMENT`,
+   executing **Phase 2** (`librarian generate --all`) unconditionally so changes
+   to existing Compute services as well as any newly added services are
+   regenerated.
+1. If new Compute service `.proto` files were detected, it inserts the new
+   directories into `google/cloud/compute/service_dirs.cmake` and
+   `google/cloud/compute/service_dirs.bzl` and commits the `librarian.yaml` and
+   `service_dirs.*` updates.
+1. It commits all remaining generated code changes (protos, export headers, and
+   C++ client sources).

@@ -69,28 +69,72 @@ function add_service_to_librarian_yaml() {
       print "          generate_grpc_transport: false"
       print "          proto_file_source: discovery_document"
     }
-    function is_section_end(line,    indent, ch) {
+    function flush_pending(    idx) {
+      for (idx = 1; idx <= pending_count; idx++) {
+        print pending[idx]
+      }
+      pending_count = 0
+    }
+    function line_indent(line) {
       match(line, /^ */)
-      indent = RLENGTH
+      return RLENGTH
+    }
+    function is_blank_or_comment(line,    indent, ch) {
+      indent = line_indent(line)
       ch = substr(line, indent + 1, 1)
-      return (indent <= 6 && ch != "" && ch != "#")
+      return (ch == "" || ch == "#")
     }
-    in_compute && in_services && !inserted && is_section_end($0) {
-      emit_service()
-      inserted = 1
-      in_compute = 0
-      in_services = 0
+    {
+      blank_or_comment = is_blank_or_comment($0)
+      indent = line_indent($0)
+
+      if (in_compute && in_services && !inserted) {
+        if (blank_or_comment) {
+          pending[++pending_count] = $0
+          next
+        }
+        if (indent <= 6) {
+          emit_service()
+          flush_pending()
+          inserted = 1
+          in_services = 0
+          if (indent <= 4) {
+            in_cpp = 0
+          }
+          if (indent <= 2) {
+            in_compute = 0
+          }
+        } else {
+          flush_pending()
+        }
+      } else if (in_compute && !inserted && !blank_or_comment) {
+        if (indent <= 2) {
+          in_compute = 0
+          in_cpp = 0
+        } else if (in_cpp && indent <= 4) {
+          in_cpp = 0
+        }
+      }
+
+      if (!inserted) {
+        if (/^  - name: compute([[:space:]]+#.*|[[:space:]]*)?$/) {
+          in_compute = 1
+          in_cpp = 0
+          in_services = 0
+        } else if (in_compute && /^    cpp:([[:space:]]+#.*|[[:space:]]*)?$/) {
+          in_cpp = 1
+          in_services = 0
+        } else if (in_compute && in_cpp && /^      services:([[:space:]]+#.*|[[:space:]]*)?$/) {
+          in_services = 1
+        }
+      }
+
+      print
     }
-    /^  - name: compute$/ {
-      in_compute = 1
-    }
-    in_compute && /^      services:$/ {
-      in_services = 1
-    }
-    { print }
     END {
       if (in_compute && in_services && !inserted) {
         emit_service()
+        flush_pending()
         inserted = 1
       }
       if (!inserted) {
